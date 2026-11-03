@@ -1,0 +1,10 @@
+name = "uniloop-media"
+main = "src/index.js"
+compatibility_date = "2026-09-01"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "uniloop-media"
+
+[vars]
+SUPABASE_URL = "https://zgsozfmbufxyuqykapvp.supabase.co"
