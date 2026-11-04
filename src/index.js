@@ -1,8 +1,10 @@
 const MAX_BYTES = 8 * 1024 * 1024;
 const TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
 const PREFIX = { post: 'posts', avatar: 'profiles', cover: 'profiles' };
+const GROUP_KINDS = { group_avatar: 'avatar', group_cover: 'cover' };
 const KEY_RE = /^(posts|profiles)\/([0-9a-f-]{36})\/[A-Za-z0-9._-]+$/;
 const LOGO_RE = /^campuses\/[0-9]+\.(png|webp|jpg)$/;
+const GROUP_RE = /^groups\/[0-9]{1,12}\/[A-Za-z0-9._-]+$/;
 
 function cors() {
   return {
@@ -20,16 +22,39 @@ function json(body, status = 200) {
   });
 }
 
+function supa(env, path, auth, init = {}) {
+  return fetch(`${env.SUPABASE_URL}${path}`, {
+    ...init,
+    headers: {
+      apikey: env.SUPABASE_PUBLISHABLE_KEY,
+      Authorization: auth,
+      'Content-Type': 'application/json',
+      ...(init.headers || {}),
+    },
+  });
+}
+
 // Asks Supabase who the caller is; returns the user id or null.
 async function getUserId(request, env) {
   const auth = request.headers.get('Authorization') || '';
   if (!auth.startsWith('Bearer ')) return null;
-  const res = await fetch(`${env.SUPABASE_URL}/auth/v1/user`, {
-    headers: { Authorization: auth, apikey: env.SUPABASE_PUBLISHABLE_KEY },
-  });
+  const res = await supa(env, '/auth/v1/user', auth);
   if (!res.ok) return null;
   const user = await res.json();
   return user && typeof user.id === 'string' ? user.id : null;
+}
+
+// Group owners and admins, or an app admin, may change a group's pictures.
+async function canManageGroup(request, env, groupId, userId) {
+  const auth = request.headers.get('Authorization') || '';
+  const res = await supa(env, `/rest/v1/group_members?select=role&group_id=eq.${groupId}&user_id=eq.${userId}`, auth);
+  if (res.ok) {
+    const rows = await res.json();
+    if (Array.isArray(rows) && rows[0] && (rows[0].role === 'owner' || rows[0].role === 'admin')) return true;
+  }
+  const adm = await supa(env, '/rest/v1/rpc/is_admin', auth, { method: 'POST', body: '{}' });
+  if (!adm.ok) return false;
+  return (await adm.json()) === true;
 }
 
 async function upload(request, env, url) {
@@ -37,8 +62,16 @@ async function upload(request, env, url) {
   if (!userId) return json({ error: 'unauthorized' }, 401);
 
   const kind = url.searchParams.get('kind') || 'post';
-  const prefix = PREFIX[kind];
-  if (!prefix) return json({ error: 'bad_kind' }, 400);
+  const groupKind = GROUP_KINDS[kind];
+  const prefix = groupKind ? null : PREFIX[kind];
+  if (!groupKind && !prefix) return json({ error: 'bad_kind' }, 400);
+
+  let groupId = null;
+  if (groupKind) {
+    groupId = url.searchParams.get('group') || '';
+    if (!/^[0-9]{1,12}$/.test(groupId)) return json({ error: 'bad_group' }, 400);
+    if (!(await canManageGroup(request, env, groupId, userId))) return json({ error: 'forbidden' }, 403);
+  }
 
   const type = (request.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
   const ext = TYPES[type];
@@ -52,7 +85,9 @@ async function upload(request, env, url) {
   if (bytes.byteLength > MAX_BYTES) return json({ error: 'too_large' }, 413);
 
   const rand = crypto.randomUUID().slice(0, 8);
-  const key = `${prefix}/${userId}/${kind}-${Date.now()}-${rand}.${ext}`;
+  const key = groupKind
+    ? `groups/${groupId}/${groupKind}-${Date.now()}-${rand}.${ext}`
+    : `${prefix}/${userId}/${kind}-${Date.now()}-${rand}.${ext}`;
   await env.BUCKET.put(key, bytes, { httpMetadata: { contentType: type } });
 
   return json({ key, url: `${url.origin}/m/${key}` }, 201);
@@ -65,7 +100,10 @@ async function serve(request, env, key) {
   const headers = new Headers(cors());
   obj.writeHttpMetadata(headers);
   headers.set('ETag', obj.httpEtag);
-  headers.set('Cache-Control', LOGO_RE.test(key) ? 'public, max-age=86400' : 'public, max-age=31536000, immutable');
+  headers.set(
+    'Cache-Control',
+    LOGO_RE.test(key) ? 'public, max-age=86400' : 'public, max-age=31536000, immutable',
+  );
   headers.set('X-Content-Type-Options', 'nosniff');
 
   if (request.headers.get('If-None-Match') === obj.httpEtag) {
@@ -95,8 +133,8 @@ export default {
       if (url.pathname.startsWith('/m/')) {
         const key = decodeURIComponent(url.pathname.slice(3));
         const match = KEY_RE.exec(key);
-        const isLogo = LOGO_RE.test(key);
-        if (!match && !isLogo) return json({ error: 'not_found' }, 404);
+        const isPublicAsset = LOGO_RE.test(key) || GROUP_RE.test(key);
+        if (!match && !isPublicAsset) return json({ error: 'not_found' }, 404);
         if (request.method === 'GET' || request.method === 'HEAD') return await serve(request, env, key);
         if (request.method === 'DELETE' && match) return await remove(request, env, key, match);
       }
