@@ -137,8 +137,8 @@ async function musicSearch(request, env, url, ctx) {
   const cacheKey = new Request(api.toString());
   let res = await cache.match(cacheKey);
   if (!res) {
-    const upstream = await fetch(api.toString(), { headers: { Accept: 'application/json' } });
-    if (!upstream.ok) return json({ error: 'search_unavailable' }, 502);
+    const upstream = await fetch(api.toString(), { headers: { Accept: 'application/json', 'User-Agent': 'Mozilla/5.0 (compatible; UniFy/1.0)' } });
+    if (!upstream.ok) return json({ error: 'search_unavailable', upstream: upstream.status }, 502);
     const data = await upstream.json();
     const results = (data.results || [])
       .filter((r) => r.trackId && r.trackName && r.artistName && r.trackViewUrl && r.artworkUrl100)
