@@ -1,8 +1,8 @@
 const MAX_BYTES = 8 * 1024 * 1024;
 const TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
-const PREFIX = { post: 'posts', avatar: 'profiles', cover: 'profiles' };
+const PREFIX = { post: 'posts', avatar: 'profiles', cover: 'profiles', spark: 'sparks' };
 const GROUP_KINDS = { group_avatar: 'avatar', group_cover: 'cover' };
-const KEY_RE = /^(posts|profiles)\/([0-9a-f-]{36})\/[A-Za-z0-9._-]+$/;
+const KEY_RE = /^(posts|profiles|sparks)\/([0-9a-f-]{36})\/[A-Za-z0-9._-]+$/;
 const LOGO_RE = /^campuses\/[0-9]+\.(png|webp|jpg)$/;
 const GROUP_RE = /^groups\/[0-9]{1,12}\/[A-Za-z0-9._-]+$/;
 
@@ -120,8 +120,47 @@ async function remove(request, env, key, match) {
   return new Response(null, { status: 204, headers: cors() });
 }
 
+async function musicSearch(request, env, url, ctx) {
+  const userId = await getUserId(request, env);
+  if (!userId) return json({ error: 'unauthorized' }, 401);
+
+  const q = (url.searchParams.get('q') || '').trim().slice(0, 80);
+  if (q.length < 2) return json({ results: [] });
+
+  const api = new URL('https://itunes.apple.com/search');
+  api.searchParams.set('term', q);
+  api.searchParams.set('media', 'music');
+  api.searchParams.set('entity', 'song');
+  api.searchParams.set('limit', '15');
+
+  const cache = caches.default;
+  const cacheKey = new Request(api.toString());
+  let res = await cache.match(cacheKey);
+  if (!res) {
+    const upstream = await fetch(api.toString(), { headers: { Accept: 'application/json' } });
+    if (!upstream.ok) return json({ error: 'search_unavailable' }, 502);
+    const data = await upstream.json();
+    const results = (data.results || [])
+      .filter((r) => r.trackId && r.trackName && r.artistName && r.trackViewUrl && r.artworkUrl100)
+      .map((r) => ({
+        id: String(r.trackId),
+        title: String(r.trackName).slice(0, 120),
+        artist: String(r.artistName).slice(0, 120),
+        art: String(r.artworkUrl100).replace('100x100bb', '300x300bb'),
+        url: String(r.trackViewUrl),
+      }))
+      .filter((r) => /^https:\/\/(music|itunes)\.apple\.com\//.test(r.url) && /^https:\/\/[a-z0-9-]+\.mzstatic\.com\//.test(r.art));
+    res = new Response(JSON.stringify({ results }), {
+      headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=3600' },
+    });
+    ctx.waitUntil(cache.put(cacheKey, res.clone()));
+  }
+  const body = await res.text();
+  return new Response(body, { headers: { 'Content-Type': 'application/json', ...cors() } });
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: cors() });
@@ -129,6 +168,9 @@ export default {
     try {
       if (request.method === 'POST' && url.pathname === '/upload') {
         return await upload(request, env, url);
+      }
+      if (request.method === 'GET' && url.pathname === '/music/search') {
+        return await musicSearch(request, env, url, ctx);
       }
       if (url.pathname.startsWith('/m/')) {
         const key = decodeURIComponent(url.pathname.slice(3));
