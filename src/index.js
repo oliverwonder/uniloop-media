@@ -1,8 +1,8 @@
 const MAX_BYTES = 8 * 1024 * 1024;
-const TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
-const PREFIX = { post: 'posts', avatar: 'profiles', cover: 'profiles', spark: 'sparks' };
+const TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a', 'audio/aac': 'aac' };
+const PREFIX = { post: 'posts', avatar: 'profiles', cover: 'profiles', spark: 'sparks', voice: 'voice' };
 const GROUP_KINDS = { group_avatar: 'avatar', group_cover: 'cover' };
-const KEY_RE = /^(posts|profiles|sparks)\/([0-9a-f-]{36})\/[A-Za-z0-9._-]+$/;
+const KEY_RE = /^(posts|profiles|sparks|voice)\/([0-9a-f-]{36})\/[A-Za-z0-9._-]+$/;
 const LOGO_RE = /^campuses\/[0-9]+\.(png|webp|jpg)$/;
 const GROUP_RE = /^groups\/[0-9]{1,12}\/[A-Za-z0-9._-]+$/;
 
@@ -77,12 +77,16 @@ async function upload(request, env, url) {
   const ext = TYPES[type];
   if (!ext) return json({ error: 'unsupported_type' }, 415);
 
+  const isAudio = type.startsWith('audio/');
+  if ((kind === 'voice') !== isAudio) return json({ error: 'unsupported_type' }, 415);
+  const limit = isAudio ? 2 * 1024 * 1024 : MAX_BYTES;
+
   const declared = Number(request.headers.get('Content-Length') || 0);
-  if (declared > MAX_BYTES) return json({ error: 'too_large' }, 413);
+  if (declared > limit) return json({ error: 'too_large' }, 413);
 
   const bytes = await request.arrayBuffer();
   if (bytes.byteLength === 0) return json({ error: 'empty' }, 400);
-  if (bytes.byteLength > MAX_BYTES) return json({ error: 'too_large' }, 413);
+  if (bytes.byteLength > limit) return json({ error: 'too_large' }, 413);
 
   const rand = crypto.randomUUID().slice(0, 8);
   const key = groupKind
@@ -94,24 +98,42 @@ async function upload(request, env, url) {
 }
 
 async function serve(request, env, key) {
-  const obj = await env.BUCKET.get(key);
+  const wantsRange = request.headers.has('Range');
+  const obj = await env.BUCKET.get(key, wantsRange ? { range: request.headers } : undefined);
   if (!obj) return json({ error: 'not_found' }, 404);
 
   const headers = new Headers(cors());
   obj.writeHttpMetadata(headers);
   headers.set('ETag', obj.httpEtag);
+  headers.set('Accept-Ranges', 'bytes');
   headers.set(
     'Cache-Control',
     LOGO_RE.test(key) ? 'public, max-age=86400' : 'public, max-age=31536000, immutable',
   );
   headers.set('X-Content-Type-Options', 'nosniff');
 
-  if (request.headers.get('If-None-Match') === obj.httpEtag) {
+  if (!wantsRange && request.headers.get('If-None-Match') === obj.httpEtag) {
     return new Response(null, { status: 304, headers });
   }
+
+  if (wantsRange && obj.range) {
+    let offset = 0;
+    let length = obj.size;
+    const r = obj.range;
+    if (r.suffix !== undefined) {
+      length = Math.min(r.suffix, obj.size);
+      offset = obj.size - length;
+    } else {
+      offset = r.offset ?? 0;
+      length = r.length ?? obj.size - offset;
+    }
+    headers.set('Content-Range', `bytes ${offset}-${offset + length - 1}/${obj.size}`);
+    headers.set('Content-Length', String(length));
+    return new Response(request.method === 'HEAD' ? null : obj.body, { status: 206, headers });
+  }
+
   return new Response(request.method === 'HEAD' ? null : obj.body, { headers });
 }
-
 async function remove(request, env, key, match) {
   const userId = await getUserId(request, env);
   if (!userId) return json({ error: 'unauthorized' }, 401);
