@@ -8,3 +8,7 @@ bucket_name = "uniloop-media"
 
 [vars]
 SUPABASE_URL = "https://zgsozfmbufxyuqykapvp.supabase.co"
+DRAIN_DRY_RUN = "1"
+
+[triggers]
+crons = ["*/10 * * * *"]

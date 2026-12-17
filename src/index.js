@@ -142,6 +142,117 @@ async function remove(request, env, key, match) {
   return new Response(null, { status: 204, headers: cors() });
 }
 
+// Deletes every file the signed-in user uploaded (called when an account is deleted). Safe to call twice.
+async function purgeAccount(request, env) {
+  const userId = await getUserId(request, env);
+  if (!userId) return json({ error: 'unauthorized' }, 401);
+  let deleted = 0;
+  for (const prefix of ['posts', 'profiles', 'sparks', 'voice']) {
+    let cursor;
+    do {
+      const page = await env.BUCKET.list({ prefix: `${prefix}/${userId}/`, cursor, limit: 1000 });
+      const keys = page.objects.map((o) => o.key);
+      if (keys.length) {
+        await env.BUCKET.delete(keys);
+        deleted += keys.length;
+      }
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor);
+  }
+  return json({ deleted });
+}
+
+const DELETABLE_RE = /^((posts|profiles|sparks|voice)\/[0-9a-f-]{36}|groups\/[0-9]{1,12})\/[A-Za-z0-9._-]+$/;
+
+function rpc(env, name, body) {
+  return fetch(`${env.SUPABASE_URL}/rest/v1/rpc/${name}`, {
+    method: 'POST',
+    headers: { apikey: env.SUPABASE_PUBLISHABLE_KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+// Deletes queued files. dry=true only reports. R2 delete is idempotent, so a retry is always safe.
+async function drain(env, dry) {
+  const secret = env.MEDIA_DRAIN_SECRET;
+  if (!secret) return { error: 'no_secret' };
+  if (dry) {
+    const r = await rpc(env, 'media_peek_pending', { p_secret: secret });
+    if (!r.ok) return { error: 'peek_failed', status: r.status };
+    return { dry: true, ...(await r.json()) };
+  }
+  const out = { dry: false, claimed: 0, deleted: 0, skipped: 0, failed: 0 };
+  for (let round = 0; round < 5; round++) {
+    const r = await rpc(env, 'media_claim_pending', { p_secret: secret, p_limit: 100 });
+    if (!r.ok) { out.error = 'claim_failed'; out.status = r.status; break; }
+    const rows = await r.json();
+    if (!Array.isArray(rows) || rows.length === 0) break;
+    out.claimed += rows.length;
+    const good = rows.filter((x) => DELETABLE_RE.test(x.key));
+    out.skipped += rows.length - good.length;
+    try {
+      if (good.length) await env.BUCKET.delete(good.map((x) => x.key));
+      out.deleted += good.length;
+      await rpc(env, 'media_mark_done', { p_secret: secret, p_ids: rows.map((x) => x.id) });
+    } catch (e) {
+      out.failed += good.length; // stays queued, retried on the next run
+    }
+  }
+  return out;
+}
+
+// Finds files in R2 that no row references (old orphans). dry=true only counts.
+async function sweep(env, url) {
+  const prefix = url.searchParams.get('prefix') || '';
+  if (!['groups/', 'voice/', 'posts/'].includes(prefix)) return { error: 'bad_prefix' };
+  const dry = url.searchParams.get('dry') !== '0';
+  const minAge = Math.max(7, Number(url.searchParams.get('min_age_days')) || 30);
+  const cutoff = Date.now() - minAge * 86400000;
+  let cursor = url.searchParams.get('cursor') || undefined;
+  const out = { dry, prefix, min_age_days: minAge, scanned: 0, too_new: 0, in_use: 0, orphans: 0, deleted: 0, sample: [], next_cursor: null };
+  for (let page = 0; page < 6; page++) {
+    const list = await env.BUCKET.list({ prefix, cursor, limit: 200 });
+    const keys = [];
+    for (const o of list.objects) {
+      out.scanned++;
+      if (!DELETABLE_RE.test(o.key)) continue;
+      if (o.uploaded.getTime() > cutoff) { out.too_new++; continue; }
+      keys.push(o.key);
+    }
+    for (let i = 0; i < keys.length; i += 50) {
+      const chunk = keys.slice(i, i + 50);
+      const r = await rpc(env, 'media_unreferenced', { p_secret: env.MEDIA_DRAIN_SECRET, p_keys: chunk });
+      if (!r.ok) { out.error = 'check_failed'; out.status = r.status; return out; }
+      const orphans = await r.json();
+      out.in_use += chunk.length - orphans.length;
+      out.orphans += orphans.length;
+      if (out.sample.length < 10) out.sample.push(...orphans.slice(0, 10 - out.sample.length));
+      if (!dry && orphans.length) { await env.BUCKET.delete(orphans); out.deleted += orphans.length; }
+    }
+    cursor = list.truncated ? list.cursor : undefined;
+    if (!cursor) break;
+  }
+  out.next_cursor = cursor || null;
+  return out;
+}
+
+async function internalRoute(request, env, url) {
+  const given = request.headers.get('X-Drain-Secret') || '';
+  if (!env.MEDIA_DRAIN_SECRET || given !== env.MEDIA_DRAIN_SECRET) return json({ error: 'forbidden' }, 403);
+  if (request.method !== 'POST') return json({ error: 'method_not_allowed' }, 405);
+  if (url.pathname === '/internal/drain') return json(await drain(env, url.searchParams.get('dry') !== '0'));
+  if (url.pathname === '/internal/sweep') return json(await sweep(env, url));
+  return json({ error: 'not_found' }, 404);
+}
+
+async function scheduledDrain(env) {
+  try {
+    const res = await drain(env, env.DRAIN_DRY_RUN !== '0');
+    console.log('media drain', JSON.stringify(res));
+  } catch (e) {
+    console.error('media drain failed', e);
+  }
+}
 async function musicSearch(request, env, url, ctx) {
   const userId = await getUserId(request, env);
   if (!userId) return json({ error: 'unauthorized' }, 401);
@@ -182,6 +293,9 @@ async function musicSearch(request, env, url, ctx) {
 }
 
 export default {
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(scheduledDrain(env));
+  },
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === 'OPTIONS') {
@@ -193,6 +307,12 @@ export default {
       }
       if (request.method === 'GET' && url.pathname === '/music/search') {
         return await musicSearch(request, env, url, ctx);
+      }
+      if (request.method === 'DELETE' && url.pathname === '/account') {
+        return await purgeAccount(request, env);
+      }
+      if (url.pathname.startsWith('/internal/')) {
+        return await internalRoute(request, env, url);
       }
       if (url.pathname.startsWith('/m/')) {
         const key = decodeURIComponent(url.pathname.slice(3));
